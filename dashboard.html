@@ -79,6 +79,7 @@
         <!-- جدول المخزون والتنبيهات -->
         <div class="bg-white rounded-xl shadow-md overflow-hidden p-6">
             <h2 class="text-lg font-bold text-gray-800 mb-4">مخزون القسم الحالي والتنبيهات الحية</h2>
+            <div id="syncStatus" class="text-xs font-bold mb-3 text-gray-500">جاري الاتصال بالشيت...</div>
             <div class="overflow-x-auto">
                 <table class="w-full text-right border-collapse">
                     <thead class="bg-gray-100 text-gray-600 uppercase text-xs">
@@ -166,7 +167,9 @@
                     }
                 });
             }
-            loadInventory();
+            renderInventory();
+            loadInventory().then(migrateOldItems);
+            setInterval(loadInventory, 60000);
         });
 
         // تشغيل كاميرا الباركود
@@ -204,94 +207,141 @@
             }
         }
 
-        // تحميل وعرض المخزون الخاص بالقسم
-        function loadInventory() {
-            const tableBody = document.getElementById('itemTableBody');
-            let localData = JSON.parse(localStorage.getItem('supermarket_inventory') || '[]');
-            
-            tableBody.innerHTML = '';
-            const deptItems = localData.filter(item => item.department === currentDept);
+        // الشيت هو المصدر الأساسي، والنسخة المحلية للعرض فقط عند انقطاع الاتصال
+        const CACHE_KEY = 'inventory_cache';
+        let inventory = readList(CACHE_KEY);
 
+        function readList(key) {
+            try { return JSON.parse(localStorage.getItem(key)) || []; } catch (e) { return []; }
+        }
+
+        function esc(v) {
+            return String(v).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+        }
+
+        function newId() {
+            return Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+        }
+
+        function deptItemsList() {
+            return inventory.filter(item => item.department === currentDept);
+        }
+
+        function setStatus(text, isError) {
+            const el = document.getElementById('syncStatus');
+            el.innerText = text;
+            el.className = 'text-xs font-bold mb-3 ' + (isError ? 'text-red-600' : 'text-gray-500');
+        }
+
+        // يرمي خطأ إذا لم يؤكد الشيت نجاح العملية
+        async function api(payload) {
+            const options = payload
+                ? { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify(payload) }
+                : undefined;
+            const res = await fetch(payload ? WEB_APP_URL : WEB_APP_URL + '?t=' + Date.now(), options);
+            const data = await res.json();
+            if (!data.ok || !Array.isArray(data.items)) throw new Error(data.error || 'bad response');
+            inventory = data.items;
+            localStorage.setItem(CACHE_KEY, JSON.stringify(inventory));
+            setStatus('✅ متصل بالشيت - آخر تحديث ' + new Date().toLocaleTimeString('ar-EG'));
+            renderInventory();
+        }
+
+        async function loadInventory() {
+            try {
+                await api();
+            } catch (error) {
+                console.error('خطأ بالتحميل:', error);
+                setStatus('⚠️ تعذر الاتصال بالشيت، المعروض آخر نسخة محفوظة على هذا الجهاز', true);
+                renderInventory();
+            }
+        }
+
+        // رفع المواد المحفوظة سابقاً على هذا الجهاز مرة واحدة
+        async function migrateOldItems() {
+            const old = readList('supermarket_inventory');
+            if (!old.length) return;
+            old.forEach(item => item.id = item.id || newId());
+            localStorage.setItem('supermarket_inventory', JSON.stringify(old));
+            try {
+                await api({ action: 'add', items: old });
+                localStorage.removeItem('supermarket_inventory');
+            } catch (error) {
+                console.error('خطأ بترحيل البيانات القديمة:', error);
+            }
+        }
+
+        function renderInventory() {
+            const tableBody = document.getElementById('itemTableBody');
+            const deptItems = deptItemsList();
             let hasUrgentAlert = false;
 
-            if (deptItems.length === 0) {
-                tableBody.innerHTML = `<tr><td colspan="8" class="text-center p-6 text-gray-500">لا توجد مواد مسجلة في قسم (${currentDept}) حتى الآن</td></tr>`;
-                document.getElementById('alertBanner').style.display = 'none';
-                return;
-            }
-
-            deptItems.forEach((item, index) => {
+            const rows = deptItems.map((item, index) => {
                 const statusObj = checkExpiryStatus(item.expiryDate);
                 if (statusObj.isNear) hasUrgentAlert = true;
 
-                tableBody.innerHTML += `
+                return `
                     <tr class="hover:bg-gray-50 transition">
                         <td class="p-3 text-gray-500">${index + 1}</td>
-                        <td class="p-3 font-mono text-xs font-bold text-gray-700">${item.barcode}</td>
-                        <td class="p-3 font-bold text-blue-900">${item.name}</td>
-                        <td class="p-3 text-gray-700">${item.location}</td>
-                        <td class="p-3 font-bold">${item.quantity}</td>
-                        <td class="p-3 font-mono text-gray-600">${item.expiryDate}</td>
+                        <td class="p-3 font-mono text-xs font-bold text-gray-700">${esc(item.barcode)}</td>
+                        <td class="p-3 font-bold text-blue-900">${esc(item.name)}</td>
+                        <td class="p-3 text-gray-700">${esc(item.location)}</td>
+                        <td class="p-3 font-bold">${esc(item.quantity)}</td>
+                        <td class="p-3 font-mono text-gray-600">${esc(item.expiryDate)}</td>
                         <td class="p-3">${statusObj.badge}</td>
                         <td class="p-3">
-                            <button onclick="deleteItem('${item.barcode}', '${item.expiryDate}')" class="text-red-600 hover:text-red-800 font-bold text-xs bg-red-50 hover:bg-red-100 px-2.5 py-1 rounded transition">حذف</button>
+                            <button data-id="${esc(item.id)}" onclick="deleteItem(this.dataset.id)" class="text-red-600 hover:text-red-800 font-bold text-xs bg-red-50 hover:bg-red-100 px-2.5 py-1 rounded transition">حذف</button>
                         </td>
                     </tr>
                 `;
             });
 
-            if (hasUrgentAlert) {
-                document.getElementById('alertBanner').style.display = 'block';
-            } else {
-                document.getElementById('alertBanner').style.display = 'none';
-            }
+            tableBody.innerHTML = rows.join('') || `<tr><td colspan="8" class="text-center p-6 text-gray-500">لا توجد مواد مسجلة في قسم (${esc(currentDept)}) حتى الآن</td></tr>`;
+            document.getElementById('alertBanner').style.display = hasUrgentAlert ? 'block' : 'none';
         }
 
-        // حفظ المادة محلياً وسحابياً
+        // لا تظهر رسالة النجاح إلا بعد تأكيد الشيت
+        let pendingId = null;
         async function addItem(e) {
             e.preventDefault();
-            const barcode = document.getElementById('itemBarcode').value.trim();
-            const name = document.getElementById('itemName').value.trim();
-            const location = document.getElementById('itemLocation').value.trim();
-            const quantity = parseInt(document.getElementById('itemQuantity').value);
-            const expiryDate = document.getElementById('itemExpiryDate').value;
+            const value = id => document.getElementById(id).value.trim();
+            // نفس الرقم عند إعادة المحاولة حتى لا تتكرر المادة
+            pendingId = pendingId || newId();
+            const newItem = {
+                id: pendingId,
+                barcode: value('itemBarcode'),
+                name: value('itemName'),
+                department: currentDept,
+                location: value('itemLocation'),
+                quantity: parseInt(value('itemQuantity')),
+                expiryDate: value('itemExpiryDate')
+            };
 
             const submitBtn = document.getElementById('saveBtn');
             submitBtn.innerText = "جاري الحفظ في الشيت...";
             submitBtn.disabled = true;
 
-            const newItem = { barcode, name, department: currentDept, location, quantity, expiryDate };
-
             try {
-                await fetch(WEB_APP_URL, {
-                    method: 'POST',
-                    mode: 'no-cors',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(newItem)
-                });
-
-                let localData = JSON.parse(localStorage.getItem('supermarket_inventory') || '[]');
-                localData.push(newItem);
-                localStorage.setItem('supermarket_inventory', JSON.stringify(localData));
-
-                alert("تم حفظ المادة بنجاح وإضافتها لقائمة مخزون القسم والتنبيهات!");
+                await api({ action: 'add', items: [newItem] });
+                pendingId = null;
+                alert("تم حفظ المادة في الشيت بنجاح!");
                 document.getElementById('itemForm').reset();
-                loadInventory();
             } catch (error) {
                 console.error("خطأ بالحفظ:", error);
-                alert("حدث خطأ أثناء الحفظ بالسحابة!");
+                alert("لم يتم تأكيد الحفظ! تأكد من الإنترنت واضغط حفظ مرة ثانية.");
             } finally {
                 submitBtn.innerText = "حفظ المادة وإضافتها لمخزون القسم";
                 submitBtn.disabled = false;
             }
         }
 
-        function deleteItem(barcode, expiryDate) {
-            if (confirm("هل أنت متأكد من حذف هذه المادة من القائمة؟")) {
-                let localData = JSON.parse(localStorage.getItem('supermarket_inventory') || '[]');
-                localData = localData.filter(item => !(item.barcode === barcode && item.expiryDate === expiryDate && item.department === currentDept));
-                localStorage.setItem('supermarket_inventory', JSON.stringify(localData));
-                loadInventory();
+        async function deleteItem(id) {
+            if (!confirm("هل أنت متأكد من حذف هذه المادة من القائمة؟")) return;
+            try {
+                await api({ action: 'delete', id, user: currentUser });
+            } catch (error) {
+                console.error("خطأ بالحذف:", error);
+                alert("لم يتم الحذف! تأكد من الإنترنت وحاول مرة ثانية.");
             }
         }
 
@@ -306,8 +356,7 @@
             doc.setFontSize(10);
             doc.text(`Employee: ${currentUser} | Date: ${new Date().toLocaleDateString()}`, 14, 28);
             
-            let localData = JSON.parse(localStorage.getItem('supermarket_inventory') || '[]');
-            let deptItems = localData.filter(item => item.department === currentDept);
+            const deptItems = deptItemsList();
             
             const tableData = deptItems.map((item, i) => [
                 i + 1, item.barcode, item.name, item.location, item.quantity, item.expiryDate
